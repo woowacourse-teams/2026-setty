@@ -89,11 +89,16 @@ public class OrderService {
             throw new BusinessException(ErrorCode.INVALID_TOKEN);
         }
         // 매물 행을 잠가 같은 매물의 주문 시도를 직렬화하고, 잠금을 기다리는 사이 같은 구매자가 만든 주문이 있으면 그것을 돌려준다.
-        listingRepository.findActiveByIdForUpdate(request.listingId());
-        final Optional<Order> createdWhileWaiting =
-                orderRepository.findPayableByListingIdAndBuyerIdForUpdate(request.listingId(), buyer.getId(), now);
-        if (createdWhileWaiting.isPresent()) {
-            return createdWhileWaiting.get();
+        // 주문이 없을 때 주문을 잠금 조회하면 MySQL이 빈 구간을 잠가 다른 매물의 주문 INSERT와 교착될 수 있으므로, 구매 신청이 있는 매물만 조회한다.
+        final boolean hasPurchaseRequest = listingRepository.findActiveByIdForUpdate(request.listingId())
+                .filter(Listing::hasPurchaseRequest)
+                .isPresent();
+        if (hasPurchaseRequest) {
+            final Optional<Order> createdWhileWaiting =
+                    orderRepository.findPayableByListingIdAndBuyerIdForUpdate(request.listingId(), buyer.getId(), now);
+            if (createdWhileWaiting.isPresent()) {
+                return createdWhileWaiting.get();
+            }
         }
 
         final ListingView.PurchaseInfo purchase =

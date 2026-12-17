@@ -9,6 +9,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,13 +28,15 @@ import setty.platform.order.domain.Order;
 import setty.platform.order.service.OrderService;
 import setty.support.MySqlIntegrationTestSupport;
 
-@SpringBootTest
+@SpringBootTest(properties = "spring.jpa.properties.hibernate.session_factory.statement_inspector="
+        + "setty.platform.order.OrderConcurrencyTest$StatementGate")
 class OrderConcurrencyTest extends MySqlIntegrationTestSupport {
 
     private static final long SELLER_ID = 101L;
     private static final long FIRST_BUYER_ID = 202L;
     private static final long SECOND_BUYER_ID = 303L;
     private static final long LISTING_ID = 11L;
+    private static final long OTHER_LISTING_ID = 12L;
 
     @Autowired
     private OrderService orderService;
@@ -61,6 +64,8 @@ class OrderConcurrencyTest extends MySqlIntegrationTestSupport {
 
     @AfterEach
     void cleanUp() {
+        StatementGate.beforeListingLock = null;
+        StatementGate.beforeOrderInsert = null;
         jdbcTemplate.update("DELETE FROM EVENT_PUBLICATION");
         jdbcTemplate.update("DELETE FROM delivery");
         jdbcTemplate.update("DELETE FROM orders");
@@ -122,8 +127,26 @@ class OrderConcurrencyTest extends MySqlIntegrationTestSupport {
     }
 
     @Test
+    void 서로_다른_매물의_주문이_동시에_INSERT해도_교착_없이_모두_성공한다() throws InterruptedException {
+        insertListing(OTHER_LISTING_ID, SELLER_ID);
+        final Member firstBuyer = memberRepository.findById(FIRST_BUYER_ID).orElseThrow();
+        final Member secondBuyer = memberRepository.findById(SECOND_BUYER_ID).orElseThrow();
+        // 두 요청이 모두 INSERT 직전까지 온 뒤 함께 진행한다. 그전에 빈 구간을 잠갔다면 서로의 INSERT를 막는다.
+        StatementGate.beforeOrderInsert = new CountDownLatch(2);
+
+        final List<Object> results = runTogether(
+                () -> orderService.pending(new OrderCreateRequest(LISTING_ID), firstBuyer),
+                () -> orderService.pending(new OrderCreateRequest(OTHER_LISTING_ID), secondBuyer));
+
+        assertThat(results).allSatisfy(result -> assertThat(result).isInstanceOf(Order.class));
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM orders", Integer.class)).isEqualTo(2);
+    }
+
+    @Test
     void 같은_구매자가_동시에_주문하면_같은_결제_대기_주문_하나를_받는다() throws InterruptedException {
         final Member buyer = memberRepository.findById(FIRST_BUYER_ID).orElseThrow();
+        // 두 요청이 모두 기존 주문이 없다고 본 뒤 매물 잠금에서 겹치게 한다.
+        StatementGate.beforeListingLock = new CountDownLatch(2);
 
         final CountDownLatch ready = new CountDownLatch(2);
         final CountDownLatch start = new CountDownLatch(1);
@@ -308,5 +331,35 @@ class OrderConcurrencyTest extends MySqlIntegrationTestSupport {
                 listingId,
                 sellerId
         );
+    }
+
+    public static class StatementGate implements StatementInspector {
+        static volatile CountDownLatch beforeListingLock;
+        static volatile CountDownLatch beforeOrderInsert;
+
+        @Override
+        public String inspect(final String sql) {
+            if (sql.contains("from listings") && sql.contains("for update")) {
+                meet(beforeListingLock);
+            } else if (sql.startsWith("insert into orders")) {
+                meet(beforeOrderInsert);
+            }
+            return sql;
+        }
+
+        private static void meet(final CountDownLatch gate) {
+            if (gate == null) {
+                return;
+            }
+            gate.countDown();
+            try {
+                if (!gate.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("다른 요청이 같은 지점에 오지 않았습니다");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
     }
 }
