@@ -19,7 +19,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -29,17 +31,23 @@ import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.event.EventListener;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import setty.delivery.api.dto.DeliveryRequestSummaryResponse;
 import setty.delivery.application.BundleCandidatesChanged;
+import setty.delivery.application.DeliveryQueryService;
 import setty.delivery.application.DeliveryRequestsChanged;
+import setty.delivery.domain.DeliveryId;
 import setty.delivery.domain.DriverId;
 import setty.global.logging.SseCompletionLogging;
+import tools.jackson.databind.ObjectMapper;
 
 /**
- * 단일 서버에서 활성 SSE 연결을 관리한다. 이벤트에는 목록 변경 여부만 담는다.
+ * 단일 서버에서 활성 SSE 연결을 관리한다.
+ * 목록이 바뀌면 내용을 받는 연결에는 바뀐 요청 한 건을, 나머지 연결에는 변경 여부만 보낸다.
  * 묶음 후보 변경은 해당 배송원 연결에만 보낸다.
  */
 @Component
@@ -53,6 +61,8 @@ public class DeliveryRequestEventStream {
     private static final long HEARTBEAT_INTERVAL_SECONDS = 15L;
     static final String CONNECTED_EVENT = "connected";
     static final String REQUESTS_CHANGED_EVENT = "delivery-requests-changed";
+    static final String REQUEST_UPSERTED_EVENT = "delivery-request-upserted";
+    static final String REQUEST_REMOVED_EVENT = "delivery-request-removed";
     static final String BUNDLE_CANDIDATES_CHANGED_EVENT = "bundle-candidates-changed";
     private static final int MAX_CONNECTIONS_PER_DRIVER = 2;
 
@@ -60,6 +70,8 @@ public class DeliveryRequestEventStream {
     private final Object subscriptionsLock = new Object();
     private final int maxTotalConnections;
     private final Supplier<SseEmitter> emitterFactory;
+    private final DeliveryQueryService deliveryQueryService;
+    private final ObjectMapper objectMapper;
     private final Clock clock;
     private final Map<RemovalReason, Counter> removalCounters = new EnumMap<>(RemovalReason.class);
     // 등록과 종료 상태 변경은 subscriptionsLock으로 함께 보호한다.
@@ -67,18 +79,27 @@ public class DeliveryRequestEventStream {
     private final ScheduledExecutorService heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().name("delivery-request-sse-heartbeat").daemon(true).factory()
     );
+    // 한 스레드가 커밋된 현재 상태를 읽어 차례로 보낸다. 같은 요청이 연달아 바뀌어도 마지막 알림은 마지막 커밋까지 반영한다.
+    private final ExecutorService changeSender = Executors.newSingleThreadExecutor(
+            Thread.ofPlatform().name("delivery-request-sse-change").daemon(true).factory()
+    );
 
     @Autowired
     public DeliveryRequestEventStream(
             @Value("${setty.delivery.request-sse.max-connections}") final int maxTotalConnections,
+            final DeliveryQueryService deliveryQueryService,
+            final ObjectMapper objectMapper,
             final MeterRegistry meterRegistry
     ) {
-        this(maxTotalConnections, () -> new SseEmitter(CONNECTION_TIMEOUT_MILLIS), meterRegistry);
+        this(maxTotalConnections, () -> new SseEmitter(CONNECTION_TIMEOUT_MILLIS),
+                deliveryQueryService, objectMapper, meterRegistry);
     }
 
     DeliveryRequestEventStream(
             final int maxTotalConnections,
             final Supplier<SseEmitter> emitterFactory,
+            final DeliveryQueryService deliveryQueryService,
+            final ObjectMapper objectMapper,
             final MeterRegistry meterRegistry
     ) {
         if (maxTotalConnections <= 0) {
@@ -86,6 +107,8 @@ public class DeliveryRequestEventStream {
         }
         this.maxTotalConnections = maxTotalConnections;
         this.emitterFactory = Objects.requireNonNull(emitterFactory);
+        this.deliveryQueryService = Objects.requireNonNull(deliveryQueryService);
+        this.objectMapper = Objects.requireNonNull(objectMapper);
         this.clock = Objects.requireNonNull(meterRegistry).config().clock();
         Gauge.builder(ACTIVE_SUBSCRIPTIONS_METRIC, this, DeliveryRequestEventStream::subscriberCount)
                 .description("Current registered delivery request SSE subscriptions")
@@ -108,11 +131,11 @@ public class DeliveryRequestEventStream {
         );
     }
 
-    public SseEmitter subscribe(final DriverId driverId) {
+    public SseEmitter subscribe(final DriverId driverId, final boolean receivesPayload) {
         Objects.requireNonNull(driverId);
         final SseEmitter emitter = emitterFactory.get();
         final UUID subscriptionId = UUID.randomUUID();
-        final Subscription subscription = new Subscription(driverId, emitter, MDC.get("requestId"));
+        final Subscription subscription = new Subscription(driverId, emitter, receivesPayload, MDC.get("requestId"));
 
         emitter.onCompletion(() -> {
             final long completedAtEpochMillis = clock.wallTime();
@@ -128,13 +151,47 @@ public class DeliveryRequestEventStream {
         return emitter;
     }
 
-    // 커밋 전에 알리면 기사 앱이 아직 반영되지 않은 목록을 다시 조회하므로 커밋 후에 보낸다.
+    // 커밋 전에 알리면 아직 반영되지 않은 상태를 읽으므로 커밋 후에 보낸다. 변경한 요청은 전송을 기다리지 않는다.
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void on(final DeliveryRequestsChanged event) {
         try {
-            notifyRequestsChanged();
+            changeSender.execute(() -> sendChange(new DeliveryId(event.deliveryId())));
+        } catch (final RejectedExecutionException exception) {
+            LOGGER.warn("종료 중이라 배송 요청 SSE 알림을 보내지 않습니다.");
+        }
+    }
+
+    private void sendChange(final DeliveryId deliveryId) {
+        try {
+            final boolean needsPayload = subscriptions.values().stream().anyMatch(Subscription::receivesPayload);
+            final ChangeMessage payload = needsPayload ? readChange(deliveryId) : ChangeMessage.REFRESH;
+            subscriptions.forEach((subscriptionId, subscription) -> {
+                final ChangeMessage message = subscription.receivesPayload() ? payload : ChangeMessage.REFRESH;
+                send(subscriptionId, subscription,
+                        SseEmitter.event().name(message.eventName()).data(message.json(), MediaType.APPLICATION_JSON));
+            });
         } catch (final RuntimeException exception) {
             LOGGER.warn("배송 요청 SSE 알림 전송에 실패했습니다.", exception);
+        }
+    }
+
+    // 모든 연결에 같은 내용을 보내므로 한 번만 읽고 한 번만 JSON으로 바꾼다.
+    private ChangeMessage readChange(final DeliveryId deliveryId) {
+        try {
+            return deliveryQueryService.findRequestIfAvailable(deliveryId)
+                    .map(request -> {
+                        final String thumbnail = deliveryQueryService.findThumbnailUrls(List.of(request.orderId()))
+                                .get(request.orderId());
+                        final Integer distance = deliveryQueryService.estimateDistanceMeters(
+                                request.pickupDongCode(), request.deliveryDongCode());
+                        return new ChangeMessage(REQUEST_UPSERTED_EVENT, objectMapper.writeValueAsString(
+                                DeliveryRequestSummaryResponse.from(request, thumbnail, distance)));
+                    })
+                    .orElseGet(() -> new ChangeMessage(REQUEST_REMOVED_EVENT,
+                            objectMapper.writeValueAsString(Map.of("deliveryId", deliveryId.value()))));
+        } catch (final RuntimeException exception) {
+            LOGGER.warn("바뀐 배송 요청을 읽지 못해 목록을 다시 조회하게 합니다. deliveryId={}", deliveryId.value(), exception);
+            return ChangeMessage.REFRESH;
         }
     }
 
@@ -152,14 +209,6 @@ public class DeliveryRequestEventStream {
         } catch (final RuntimeException exception) {
             LOGGER.warn("묶음 후보 SSE 알림 전송에 실패했습니다.", exception);
         }
-    }
-
-    void notifyRequestsChanged() {
-        subscriptions.forEach((subscriptionId, subscription) -> send(
-                subscriptionId,
-                subscription,
-                SseEmitter.event().name(REQUESTS_CHANGED_EVENT).data("{}")
-        ));
     }
 
     @PreDestroy
@@ -180,6 +229,7 @@ public class DeliveryRequestEventStream {
                     .toList();
         }
         heartbeatScheduler.shutdownNow();
+        changeSender.shutdownNow();
         removals.forEach(this::recordRemoval);
         removals.forEach(removal -> removal.subscription().emitter().complete());
     }
@@ -283,7 +333,13 @@ public class DeliveryRequestEventStream {
         }
     }
 
-    private record Subscription(DriverId driverId, SseEmitter emitter, String requestId) {
+    private record ChangeMessage(String eventName, String json) {
+
+        // 받은 화면이 목록을 다시 조회한다.
+        private static final ChangeMessage REFRESH = new ChangeMessage(REQUESTS_CHANGED_EVENT, "{}");
+    }
+
+    private record Subscription(DriverId driverId, SseEmitter emitter, boolean receivesPayload, String requestId) {
     }
 
     private record Removal(

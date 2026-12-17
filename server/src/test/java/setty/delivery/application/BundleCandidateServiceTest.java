@@ -118,7 +118,7 @@ class BundleCandidateServiceTest {
         events.clear();
 
         deliveries.waiting(1, 10_000, HERE, NEAR_MY_DESTINATION);
-        service.on(new DeliveryRequestsChanged(HERE.code(), NEAR_MY_DESTINATION.code()));
+        service.on(new DeliveryRequestsChanged(1L, HERE.code(), NEAR_MY_DESTINATION.code()));
 
         assertThat(events).containsExactly(new BundleCandidatesChanged(DRIVER.value()));
         assertThat(ids(service.findCandidates(DRIVER))).containsExactly(1L);
@@ -133,18 +133,18 @@ class BundleCandidateServiceTest {
         events.clear();
 
         deliveries.take(1);
-        service.on(new DeliveryRequestsChanged(HERE.code(), MY_DESTINATION.code()));
+        service.on(new DeliveryRequestsChanged(1L, HERE.code(), MY_DESTINATION.code()));
         assertThat(events).containsExactly(new BundleCandidatesChanged(DRIVER.value()));
         assertThat(ids(service.findCandidates(DRIVER))).isEmpty();
 
         deliveries.waiting(1, 10_000, HERE, MY_DESTINATION);
-        service.on(new DeliveryRequestsChanged(HERE.code(), MY_DESTINATION.code()));
+        service.on(new DeliveryRequestsChanged(1L, HERE.code(), MY_DESTINATION.code()));
         assertThat(ids(service.findCandidates(DRIVER))).containsExactly(1L);
     }
 
     @Test
     void 칸이_없는_요청의_변경은_캐시를_건드리지_않는다() {
-        service.on(new DeliveryRequestsChanged(null, null));
+        service.on(new DeliveryRequestsChanged(1L, null, null));
 
         assertThat(deliveries.pairQueries).isZero();
         assertThat(events).isEmpty();
