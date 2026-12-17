@@ -163,16 +163,23 @@ public class DeliveryRequestEventStream {
 
     private void sendChange(final DeliveryId deliveryId) {
         try {
-            final boolean needsPayload = subscriptions.values().stream().anyMatch(Subscription::receivesPayload);
-            final ChangeMessage payload = needsPayload ? readChange(deliveryId) : ChangeMessage.REFRESH;
-            subscriptions.forEach((subscriptionId, subscription) -> {
-                final ChangeMessage message = subscription.receivesPayload() ? payload : ChangeMessage.REFRESH;
-                send(subscriptionId, subscription,
-                        SseEmitter.event().name(message.eventName()).data(message.json(), MediaType.APPLICATION_JSON));
-            });
+            // 내용이 필요 없는 연결은 DB 조회를 기다리지 않게 먼저 보낸다.
+            sendToAll(false, ChangeMessage.REFRESH);
+            if (subscriptions.values().stream().anyMatch(Subscription::receivesPayload)) {
+                sendToAll(true, readChange(deliveryId));
+            }
         } catch (final RuntimeException exception) {
             LOGGER.warn("배송 요청 SSE 알림 전송에 실패했습니다.", exception);
         }
+    }
+
+    private void sendToAll(final boolean receivesPayload, final ChangeMessage message) {
+        subscriptions.forEach((subscriptionId, subscription) -> {
+            if (subscription.receivesPayload() == receivesPayload) {
+                send(subscriptionId, subscription,
+                        SseEmitter.event().name(message.eventName()).data(message.json(), MediaType.APPLICATION_JSON));
+            }
+        });
     }
 
     // 모든 연결에 같은 내용을 보내므로 한 번만 읽고 한 번만 JSON으로 바꾼다.

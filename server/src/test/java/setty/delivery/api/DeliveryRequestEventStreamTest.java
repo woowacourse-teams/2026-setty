@@ -62,7 +62,7 @@ class DeliveryRequestEventStreamTest {
     private static final DriverId FIRST_DRIVER = new DriverId(1L);
     private static final DriverId SECOND_DRIVER = new DriverId(2L);
     private static final DeliveryId DELIVERY_ID = new DeliveryId(7L);
-    private static final DeliveryRequestsChanged CHANGED = new DeliveryRequestsChanged(7L, null, null);
+    private static final DeliveryRequestsChanged CHANGED = new DeliveryRequestsChanged(7L, null, null, null);
     private static final int MAX_TOTAL_CONNECTIONS = 3;
     private static final String CONNECTED_EVENT = "event:connected\ndata:{}\n\n";
     private static final String REQUESTS_CHANGED_EVENT = "event:delivery-requests-changed\ndata:{}\n\n";
@@ -234,6 +234,27 @@ class DeliveryRequestEventStreamTest {
         assertThat(emitter.events).hasSize(3);
         assertThat(emitter.events.get(1)).startsWith("event:delivery-request-upserted\n");
         assertThat(emitter.events.get(2)).startsWith("event:delivery-request-removed\n");
+    }
+
+    @Test
+    void connectionWithoutPayloadIsNotDelayedByTheRead() throws Exception {
+        final CountDownLatch release = new CountDownLatch(1);
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID)).thenAnswer(invocation -> {
+            await(release);
+            return Optional.empty();
+        });
+        stream.subscribe(FIRST_DRIVER, true);
+        stream.subscribe(SECOND_DRIVER, false);
+        try {
+            stream.on(CHANGED);
+
+            Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertThat(emitters.get(1).events).containsExactly(CONNECTED_EVENT, REQUESTS_CHANGED_EVENT));
+            assertThat(emitters.get(0).events).containsExactly(CONNECTED_EVENT);
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test

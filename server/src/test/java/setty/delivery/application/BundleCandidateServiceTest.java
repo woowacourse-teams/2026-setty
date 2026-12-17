@@ -118,7 +118,7 @@ class BundleCandidateServiceTest {
         events.clear();
 
         deliveries.waiting(1, 10_000, HERE, NEAR_MY_DESTINATION);
-        service.on(new DeliveryRequestsChanged(1L, HERE.code(), NEAR_MY_DESTINATION.code()));
+        service.on(new DeliveryRequestsChanged(1L, HERE.code(), NEAR_MY_DESTINATION.code(), null));
 
         assertThat(events).containsExactly(new BundleCandidatesChanged(DRIVER.value()));
         assertThat(ids(service.findCandidates(DRIVER))).containsExactly(1L);
@@ -133,18 +133,53 @@ class BundleCandidateServiceTest {
         events.clear();
 
         deliveries.take(1);
-        service.on(new DeliveryRequestsChanged(1L, HERE.code(), MY_DESTINATION.code()));
+        service.on(new DeliveryRequestsChanged(1L, HERE.code(), MY_DESTINATION.code(), null));
         assertThat(events).containsExactly(new BundleCandidatesChanged(DRIVER.value()));
         assertThat(ids(service.findCandidates(DRIVER))).isEmpty();
 
         deliveries.waiting(1, 10_000, HERE, MY_DESTINATION);
-        service.on(new DeliveryRequestsChanged(1L, HERE.code(), MY_DESTINATION.code()));
+        service.on(new DeliveryRequestsChanged(1L, HERE.code(), MY_DESTINATION.code(), null));
         assertThat(ids(service.findCandidates(DRIVER))).containsExactly(1L);
     }
 
     @Test
+    void 배차가_바뀐_배송원에게는_다른_칸에_있어도_달라진_후보를_알린다() {
+        deliveries.inProgress(100, DRIVER, MY_DESTINATION);
+        deliveries.waiting(1, 10_000, HERE, MY_DESTINATION);
+        service.fillOnStartup();
+        service.updateLocation(DRIVER, latitudeOf(HERE), longitudeOf(HERE));
+        events.clear();
+
+        // 멀리 떨어진 칸에서 출발하는 배차를 취소해 도착지가 없어졌다.
+        deliveries.waiting(100, 10_000, FAR_FROM_MY_DESTINATION, MY_DESTINATION);
+        service.on(new DeliveryRequestsChanged(
+                100L, FAR_FROM_MY_DESTINATION.code(), MY_DESTINATION.code(), DRIVER.value()));
+
+        assertThat(events).containsExactly(new BundleCandidatesChanged(DRIVER.value()));
+        assertThat(ids(service.findCandidates(DRIVER))).isEmpty();
+    }
+
+    @Test
+    void 한_화면이_달라진_후보를_먼저_조회하면_다른_화면에도_한_번_알린다() {
+        deliveries.inProgress(100, DRIVER, MY_DESTINATION);
+        deliveries.waiting(1, 10_000, HERE, MY_DESTINATION);
+        service.fillOnStartup();
+        service.updateLocation(DRIVER, latitudeOf(HERE), longitudeOf(HERE));
+        events.clear();
+
+        deliveries.take(1);
+        cache.reload(HERE.code(), MY_DESTINATION.code());
+        assertThat(ids(service.findCandidates(DRIVER))).isEmpty();
+        assertThat(events).containsExactly(new BundleCandidatesChanged(DRIVER.value()));
+
+        // 알림을 받은 화면들이 다시 조회해도 같은 목록이면 더 알리지 않는다.
+        service.findCandidates(DRIVER);
+        assertThat(events).hasSize(1);
+    }
+
+    @Test
     void 칸이_없는_요청의_변경은_캐시를_건드리지_않는다() {
-        service.on(new DeliveryRequestsChanged(1L, null, null));
+        service.on(new DeliveryRequestsChanged(1L, null, null, null));
 
         assertThat(deliveries.pairQueries).isZero();
         assertThat(events).isEmpty();

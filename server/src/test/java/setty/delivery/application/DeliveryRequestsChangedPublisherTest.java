@@ -60,7 +60,7 @@ class DeliveryRequestsChangedPublisherTest {
 
         final InOrder inOrder = inOrder(deliveryRepository, eventPublisher);
         inOrder.verify(deliveryRepository).save(any(Delivery.class));
-        inOrder.verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, null, null));
+        inOrder.verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, null, null, null));
     }
 
     @Test
@@ -83,7 +83,7 @@ class DeliveryRequestsChangedPublisherTest {
 
         service.accept(new DeliveryId(1L), new DriverId(3L), REQUESTED_AT);
 
-        verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, 1_468_580_097, 1_468_875_040));
+        verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, 1_468_580_097, 1_468_875_040, 3L));
     }
 
     @Test
@@ -114,6 +114,6 @@ class DeliveryRequestsChangedPublisherTest {
         service.cancelAssignment(new DeliveryId(1L), new DriverId(3L), cancelledAt);
 
         verify(eventPublisher).publishEvent(new DeliveryAssignmentCancelled(1L, 2L, 3L, acceptedAt, cancelledAt));
-        verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, null, null));
+        verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, null, null, 3L));
     }
 }

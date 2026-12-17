@@ -37,6 +37,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import setty.delivery.application.DeliveryLifecycleService;
@@ -384,11 +385,22 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
             publishChange();
             assertThat(eventStream.subscriberCount()).isEqualTo(expected);
         });
+        awaitChangesSent();
+    }
+
+    // 단절을 확인하려고 보낸 알림이 남아 있다가 다음에 연결한 화면에 섞이지 않게 한다. 전송 스레드는 하나다.
+    private void awaitChangesSent() {
+        try {
+            ((ExecutorService) ReflectionTestUtils.getField(eventStream, "changeSender"))
+                    .submit(() -> { }).get(HTTP_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        } catch (final Exception exception) {
+            throw new AssertionError(exception);
+        }
     }
 
     private void publishChange() {
         new TransactionTemplate(transactionManager).executeWithoutResult(status ->
-                eventPublisher.publishEvent(new DeliveryRequestsChanged(1L, null, null)));
+                eventPublisher.publishEvent(new DeliveryRequestsChanged(1L, null, null, null)));
     }
 
     private long registerRequest(final long orderId) {
