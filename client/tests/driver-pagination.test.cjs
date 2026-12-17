@@ -287,6 +287,16 @@ test('다음 페이지를 읽는 동안 빠지거나 다시 열린 요청도 응
     assert.deepEqual(ids(store), [4, 2, 1]);
 });
 
+test('이전 조회 때 빠졌다가 다시 열린 요청은 다음 페이지를 읽어도 사라지지 않는다', async () => {
+    const boundary = '2026-12-17T03:00:01Z';
+    const { context, store } = await opened([request(5, boundary), request(4, boundary)], cursor(4, micros(boundary)));
+    store.refresh(); store.apply(removed(5));
+    context.requests[1].resolve({ items: [request(5, boundary), request(4, boundary)], nextCursor: cursor(4, micros(boundary)) }); await settle();
+    store.apply(upserted(request(5, boundary)));
+    store.loadMore(); context.requests[2].resolve({ items: [request(1)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [5, 4, 1]);
+});
+
 test('첫 조회 중에 온 변경은 응답과 합치고 조회에 실패한 화면은 변경이 오면 다시 조회한다', async () => {
     const context = driver(), store = context.requestPageStore;
     context.enter(store); store.apply(removed(2));

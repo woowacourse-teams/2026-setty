@@ -30,8 +30,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -193,6 +195,45 @@ class DeliveryRequestEventStreamTest {
         }
         awaitChangesSent();
         assertThat(emitters.getFirst().events).hasSize(3);
+    }
+
+    @Test
+    void laterChangeIsNotSentBeforeAnEarlierChangeThatAlreadyReadTheOldState() throws Exception {
+        final AtomicReference<Optional<DeliveryRequest.Detail>> current =
+                new AtomicReference<>(Optional.of(availableRequest()));
+        final CountDownLatch oldStateRead = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID)).thenAnswer(invocation -> current.get());
+        when(deliveryQueryService.findThumbnailUrls(List.of(70L))).thenAnswer(invocation -> {
+            oldStateRead.countDown();
+            await(release);
+            return Map.of();
+        });
+        stream.subscribe(FIRST_DRIVER, true);
+        final CapturingSseEmitter emitter = emitters.getFirst();
+        final ExecutorService requests = Executors.newFixedThreadPool(2);
+        try {
+            final Future<?> reopened = requests.submit(() -> stream.on(CHANGED));
+            assertThat(oldStateRead.await(5, TimeUnit.SECONDS)).isTrue();
+            current.set(Optional.empty());
+            final Future<?> accepted = requests.submit(() -> stream.on(CHANGED));
+
+            // 나중 변경이 먼저 나가면, 뒤이어 나간 이전 상태가 수락된 요청을 화면에 되살린다.
+            Awaitility.await().during(Duration.ofMillis(300)).atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(emitter.events).containsExactly(CONNECTED_EVENT));
+            release.countDown();
+            reopened.get(5, TimeUnit.SECONDS);
+            accepted.get(5, TimeUnit.SECONDS);
+            awaitChangesSent();
+        } finally {
+            release.countDown();
+            requests.shutdownNow();
+        }
+
+        assertThat(emitter.events).hasSize(3);
+        assertThat(emitter.events.get(1)).startsWith("event:delivery-request-upserted\n");
+        assertThat(emitter.events.get(2)).startsWith("event:delivery-request-removed\n");
     }
 
     @Test
