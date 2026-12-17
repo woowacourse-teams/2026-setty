@@ -264,6 +264,13 @@ test('아직 읽지 않은 페이지의 요청은 넣지 않고 그 페이지를
     assert.deepEqual(ids(store), [5, 6, 4, 3, 2]);
 });
 
+test('읽은 목록의 마지막 요청이 빠졌다가 다시 열리면 다시 나타난다', async () => {
+    const boundary = '2026-12-17T03:00:01Z';
+    const { store } = await opened([request(5, boundary), request(4, boundary)], cursor(4, micros(boundary)));
+    store.apply(removed(4)); store.apply(upserted(request(4, boundary)));
+    assert.deepEqual(ids(store), [5, 4]);
+});
+
 test('조회 중에 온 변경은 바로 보여 주고 변경 전 응답이 늦게 와도 되돌리지 않는다', async () => {
     const { context, store } = await opened([request(3), request(2)]);
     store.refresh();

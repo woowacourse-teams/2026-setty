@@ -161,8 +161,8 @@ function withChanges(items: DeliverySummary[], nextCursor: string | null, change
             return current.map((item) => (item.deliveryId === delivery.deliveryId ? delivery : item));
         }
         const position = cursorOf(delivery);
-        // 아직 읽지 않은 페이지의 요청은 스크롤해 그 페이지를 읽을 때 들어온다.
-        if (nextCursor !== null && !isNewerCursor(position, nextCursor)) return current;
+        // 커서보다 오래된 요청은 아직 읽지 않은 페이지에 있어 스크롤할 때 들어온다. 커서 자리의 요청은 이미 읽은 목록의 마지막이다.
+        if (nextCursor !== null && isNewerCursor(nextCursor, position)) return current;
         const index = current.findIndex((item) => isNewerCursor(position, cursorOf(item)));
         return index === -1 ? [...current, delivery] : [...current.slice(0, index), delivery, ...current.slice(index)];
     }, items);
