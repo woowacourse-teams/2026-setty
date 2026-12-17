@@ -1,7 +1,7 @@
 import { isUnauthorized, toLoadError, toUserMessage, type LoadState } from '../../api/errors';
 import { deliveryRepository } from '../../api/deliveryRepository';
 import { deliveryTokenStore } from '../../api/http';
-import type { DeliveryPage, DeliverySummary } from '../../model/delivery';
+import type { DeliveryPage, DeliveryRequestChange, DeliverySummary } from '../../model/delivery';
 import { showSnackbar } from '../../ui/snackbar';
 
 type PageState = {
@@ -23,6 +23,8 @@ export function createDeliveryPageStore(fetchPage: (cursor: string | null) => Pr
     let version = 0;
     let refreshing: number | null = null;
     let refreshQueued = false;
+    // 조회 중에 온 변경. 응답이 변경 전 상태일 수 있어 응답을 받은 뒤 다시 적용한다.
+    let pendingChanges: DeliveryRequestChange[] = [];
     let onUnauthorized = () => {};
     const listeners = new Set<() => void>();
 
@@ -49,6 +51,7 @@ export function createDeliveryPageStore(fetchPage: (cursor: string | null) => Pr
         }
         const request = ++version;
         refreshing = request;
+        pendingChanges = [];
         const hasLoadedItems = snapshot.state.status === 'success' && snapshot.state.data.length > 0;
         const boundary = snapshot.nextCursor;
         update({
@@ -68,7 +71,7 @@ export function createDeliveryPageStore(fetchPage: (cursor: string | null) => Pr
                 items = unique(items, next.items);
                 cursor = next.nextCursor;
             }
-            update({ state: { status: 'success', data: items }, nextCursor: cursor });
+            update({ state: { status: 'success', data: withChanges(items, cursor, pendingChanges) }, nextCursor: cursor });
         } catch (error) {
             if (isCurrent(request)) fail(error);
         } finally {
@@ -87,11 +90,16 @@ export function createDeliveryPageStore(fetchPage: (cursor: string | null) => Pr
         const cursor = snapshot.nextCursor;
         if (cursor === null || snapshot.state.status !== 'success' || snapshot.isRefreshing || snapshot.isLoadingMore) return;
         const request = ++version;
+        pendingChanges = [];
         update({ isLoadingMore: true, hasLoadMoreError: false });
         try {
             const page = await fetchPage(cursor);
             if (!isCurrent(request) || snapshot.state.status !== 'success') return;
-            update({ state: { status: 'success', data: unique(snapshot.state.data, page.items) }, nextCursor: page.nextCursor });
+            const items = unique(snapshot.state.data, page.items);
+            update({
+                state: { status: 'success', data: withChanges(items, page.nextCursor, pendingChanges) },
+                nextCursor: page.nextCursor
+            });
         } catch (error) {
             if (isCurrent(request)) {
                 update({ hasLoadMoreError: true });
@@ -100,6 +108,15 @@ export function createDeliveryPageStore(fetchPage: (cursor: string | null) => Pr
         } finally {
             if (isCurrent(request)) update({ isLoadingMore: false });
         }
+    }
+
+    /** 바뀐 한 건만 목록에 반영한다. 아직 목록을 받지 못했으면 목록을 조회한다. */
+    function apply(change: DeliveryRequestChange) {
+        if (account !== deliveryTokenStore.get()) return;
+        if (refreshing !== null || snapshot.isLoadingMore) pendingChanges.push(change);
+        else if (snapshot.state.status !== 'success') void refresh();
+        if (snapshot.state.status !== 'success') return;
+        update({ state: { status: 'success', data: withChanges(snapshot.state.data, snapshot.nextCursor, [change]) } });
     }
 
     return {
@@ -115,13 +132,15 @@ export function createDeliveryPageStore(fetchPage: (cursor: string | null) => Pr
                 account = token;
                 refreshing = null;
                 refreshQueued = false;
+                pendingChanges = [];
                 snapshot = initialState;
             }
             onUnauthorized = navigateToLogin;
             void refresh();
         },
         refresh,
-        loadMore
+        loadMore,
+        apply
     };
 }
 
@@ -132,6 +151,27 @@ function unique(current: DeliverySummary[], incoming: DeliverySummary[]) {
         seen.add(item.deliveryId);
         return true;
     })];
+}
+
+function withChanges(items: DeliverySummary[], nextCursor: string | null, changes: DeliveryRequestChange[]) {
+    return changes.reduce((current, change) => {
+        if (change.type === 'removed') return current.filter((item) => item.deliveryId !== change.deliveryId);
+        const { delivery } = change;
+        if (current.some((item) => item.deliveryId === delivery.deliveryId)) {
+            return current.map((item) => (item.deliveryId === delivery.deliveryId ? delivery : item));
+        }
+        const position = cursorOf(delivery);
+        // 커서보다 오래된 요청은 아직 읽지 않은 페이지에 있어 스크롤할 때 들어온다. 커서 자리의 요청은 이미 읽은 목록의 마지막이다.
+        if (nextCursor !== null && isNewerCursor(nextCursor, position)) return current;
+        const index = current.findIndex((item) => isNewerCursor(position, cursorOf(item)));
+        return index === -1 ? [...current, delivery] : [...current.slice(0, index), delivery, ...current.slice(index)];
+    }, items);
+}
+
+// 서버는 초 아래 자릿수를 필요한 만큼만 보내므로(없거나 3·6자리) 마이크로초로 맞춘다.
+function cursorOf({ requestedAt = '', deliveryId }: DeliverySummary) {
+    const [seconds, fraction = ''] = requestedAt.replace('Z', '').split('.');
+    return `${Date.parse(`${seconds}Z`) / 1000}${fraction.slice(0, 6).padEnd(6, '0')}_${deliveryId}`;
 }
 
 // 서버 DeliveryCursor의 epoch 마이크로초_ID 순서를 정밀도 손실 없이 비교한다.

@@ -1,6 +1,7 @@
 import type { DriverNotification } from '../model/notification';
 import type {
     BundleCandidates,
+    DeliveryRequestChange,
     DeliveryRequestDetail,
     DeliveryPage,
     DeliverySignUpForm,
@@ -93,19 +94,22 @@ export const deliveryRepository = {
 };
 
 const REQUESTS_CHANGED_EVENT = 'delivery-requests-changed';
+const REQUEST_UPSERTED_EVENT = 'delivery-request-upserted';
+const REQUEST_REMOVED_EVENT = 'delivery-request-removed';
 const BUNDLE_CANDIDATES_CHANGED_EVENT = 'bundle-candidates-changed';
 const INITIAL_RECONNECT_DELAY_MILLIS = 1_000;
 const MAX_RECONNECT_DELAY_MILLIS = 30_000;
 
 /**
- * 배차 요청 목록이 바뀌면 알린다. 화면이 보이는 동안만 서버 SSE에 연결하고, 끊기면 점점 늦게 다시 연결한다.
+ * 배차 요청 목록이 바뀌면 바뀐 한 건을 [onRequestChange]로 알린다. 화면이 보이는 동안만 서버 SSE에 연결하고, 끊기면 점점 늦게 다시 연결한다.
  * EventSource는 인증 헤더를 붙일 수 없어 fetch 응답 본문을 직접 읽는다.
- * 연결할 때마다 한 번 알려 끊긴 사이의 변경도 다시 불러오게 한다.
+ * 연결할 때마다 [onChanged]를 한 번 불러 끊긴 사이의 변경도 다시 불러오게 한다. 서버가 바뀐 내용을 읽지 못했을 때도 [onChanged]가 온다.
  * 서버는 배송원 한 명당 연결 수를 제한하므로(초과하면 429) 연결되지 않은 동안은 [onLiveChange]로 알려 화면이 대신 주기적으로 불러오게 한다.
  * 묶음 후보가 바뀌면 이 배송원 연결에만 [onBundleChanged]가 온다.
  */
 export function subscribeRequestEvents(
     onChanged: () => void,
+    onRequestChange: (change: DeliveryRequestChange) => void,
     onUnauthorized: () => void,
     onLiveChange: (isLive: boolean) => void,
     onBundleChanged: () => void = () => {}
@@ -140,7 +144,7 @@ export function subscribeRequestEvents(
         controller = current;
         let shouldReconnect = true;
         try {
-            const response = await fetch('/api/delivery/requests/events', {
+            const response = await fetch('/api/delivery/requests/events?payload=true', {
                 headers: { Accept: 'text/event-stream', Authorization: `Bearer ${token}` },
                 signal: current.signal
             });
@@ -153,7 +157,9 @@ export function subscribeRequestEvents(
             reconnectDelay = INITIAL_RECONNECT_DELAY_MILLIS;
             onLiveChange(true);
             onChanged();
-            await readEvents(response.body, (eventName) => {
+            await readEvents(response.body, (eventName, data) => {
+                if (eventName === REQUEST_UPSERTED_EVENT) onRequestChange({ type: 'upserted', delivery: JSON.parse(data) });
+                if (eventName === REQUEST_REMOVED_EVENT) onRequestChange({ type: 'removed', deliveryId: JSON.parse(data).deliveryId });
                 if (eventName === REQUESTS_CHANGED_EVENT) onChanged();
                 if (eventName === BUNDLE_CANDIDATES_CHANGED_EVENT) onBundleChanged();
             });
@@ -184,7 +190,7 @@ export function subscribeRequestEvents(
     };
 }
 
-async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (eventName: string) => void) {
+async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (eventName: string, data: string) => void) {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -196,9 +202,9 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (eventName:
             for (;;) {
                 const boundary = /\r?\n\r?\n/.exec(buffer);
                 if (!boundary) break;
-                const eventName = eventNameOf(buffer.slice(0, boundary.index));
+                const event = parseEvent(buffer.slice(0, boundary.index));
                 buffer = buffer.slice(boundary.index + boundary[0].length);
-                if (eventName !== null) onEvent(eventName);
+                if (event !== null) onEvent(event.name, event.data);
             }
         }
     } finally {
@@ -206,17 +212,17 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (eventName:
     }
 }
 
-/** SSE 이벤트 하나의 이름. 데이터가 없는 주석·keep-alive면 null. */
-function eventNameOf(block: string): string | null {
-    let eventName = 'message';
-    let hasData = false;
+/** SSE 이벤트 하나의 이름과 데이터. 데이터가 없는 주석·keep-alive면 null. */
+function parseEvent(block: string): { name: string; data: string } | null {
+    let name = 'message';
+    const data: string[] = [];
     for (const line of block.split(/\r?\n/)) {
         if (line.startsWith(':')) continue;
         const separator = line.indexOf(':');
         const field = separator === -1 ? line : line.slice(0, separator);
         const value = separator === -1 ? '' : line.slice(separator + 1).replace(/^ /, '');
-        if (field === 'event') eventName = value;
-        if (field === 'data') hasData = true;
+        if (field === 'event') name = value;
+        if (field === 'data') data.push(value);
     }
-    return hasData ? eventName : null;
+    return data.length > 0 ? { name, data: data.join('\n') } : null;
 }

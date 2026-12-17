@@ -2,6 +2,7 @@ package setty.delivery.application;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -53,8 +54,12 @@ public class DeliveryQueryService {
     }
 
     public DeliveryRequest.Detail findAvailableRequest(final DeliveryId deliveryId) {
-        return deliveryQueryRepository.findAvailableRequestById(deliveryId)
+        return findRequestIfAvailable(deliveryId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.DELIVERY_NOT_FOUND));
+    }
+
+    public Optional<DeliveryRequest.Detail> findRequestIfAvailable(final DeliveryId deliveryId) {
+        return deliveryQueryRepository.findAvailableRequestById(deliveryId);
     }
 
     public List<Shipment.Summary> findShipments(final DriverId driverId) {

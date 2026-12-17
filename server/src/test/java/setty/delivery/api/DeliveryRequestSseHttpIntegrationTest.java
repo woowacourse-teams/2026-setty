@@ -23,6 +23,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -36,16 +37,20 @@ import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import setty.delivery.application.DeliveryLifecycleService;
 import setty.delivery.application.DeliveryRequestsChanged;
 import setty.delivery.application.RegisterDeliveryService;
+import setty.delivery.domain.DeliveryId;
 import setty.delivery.domain.DriverId;
 import setty.delivery.domain.OrderId;
 import setty.delivery.domain.delivery.DeliveryPoint;
 import setty.delivery.domain.delivery.DeliveryRoute;
 import setty.delivery.domain.delivery.EstimatedDeliveryFee;
 import setty.delivery.domain.delivery.FurnitureInfo;
+import setty.global.exception.BusinessException;
 import setty.support.MySqlIntegrationTestSupport;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -77,6 +82,9 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
 
     @Autowired
     private RegisterDeliveryService registerDeliveryService;
+
+    @Autowired
+    private DeliveryLifecycleService lifecycleService;
 
     @Autowired
     private ApplicationEventPublisher eventPublisher;
@@ -207,6 +215,61 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
     }
 
     @Test
+    void payloadConnectionReceivesEachChangeWithoutReadingTheListAgain() throws Exception {
+        final SseConnection payload = connect(1, true);
+        final SseConnection legacy = connect(2);
+
+        final long deliveryId = registerRequest(94_003L);
+        assertUpserted(receive(payload), deliveryId);
+
+        lifecycleService.accept(new DeliveryId(deliveryId), driverIds.get(3), Instant.now());
+        assertRemoved(receive(payload), deliveryId);
+
+        lifecycleService.cancelAssignment(new DeliveryId(deliveryId), driverIds.get(3), Instant.now());
+        assertUpserted(receive(payload), deliveryId);
+
+        lifecycleService.cancel(OrderId.from(94_003L), "cancel-sse-payload", Instant.now());
+        assertRemoved(receive(payload), deliveryId);
+
+        for (int change = 0; change < 4; change++) {
+            assertThat(receive(legacy)).isEqualTo(
+                    new SseEvent(DeliveryRequestEventStream.REQUESTS_CHANGED_EVENT, "{}"));
+        }
+    }
+
+    @Test
+    void lastEventMatchesTheDatabaseWhenTwoDriversCompeteForTheSameRequest() throws Exception {
+        final SseConnection connection = connect(1, true);
+        final long deliveryId = registerRequest(94_004L);
+        assertUpserted(receive(connection), deliveryId);
+        final AtomicInteger changes = new AtomicInteger();
+
+        final List<Future<?>> drivers = List.of(2, 3).stream().<Future<?>>map(driver -> readers.submit(() -> {
+            for (int attempt = 0; attempt < 20; attempt++) {
+                if (accept(deliveryId, driver)) {
+                    lifecycleService.cancelAssignment(new DeliveryId(deliveryId), driverIds.get(driver), Instant.now());
+                    changes.addAndGet(2);
+                }
+            }
+            // 둘 중 하나만 성공해 마지막 상태는 수락됨이다.
+            if (accept(deliveryId, driver)) {
+                changes.incrementAndGet();
+            }
+        })).toList();
+        for (final Future<?> driver : drivers) {
+            driver.get(30, TimeUnit.SECONDS);
+        }
+
+        SseEvent last = null;
+        for (int change = 0; change < changes.get(); change++) {
+            last = receive(connection);
+        }
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM delivery WHERE id = ?", String.class, deliveryId))
+                .isEqualTo("ACCEPTED");
+        assertRemoved(last, deliveryId);
+    }
+
+    @Test
     void memberTokenIsRejectedWithJsonBeforeSse() throws Exception {
         jdbcTemplate.update("""
                 INSERT INTO members (login_id, password, role, phone_number, address, token, token_expires_at)
@@ -218,9 +281,37 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
         assertThat(eventStream.subscriberCount()).isZero();
     }
 
+    private boolean accept(final long deliveryId, final int driver) {
+        try {
+            lifecycleService.accept(new DeliveryId(deliveryId), driverIds.get(driver), Instant.now());
+            return true;
+        } catch (final BusinessException exception) {
+            return false;
+        }
+    }
+
+    // 목록 API의 한 줄과 같은 내용이어야 웹이 다시 조회하지 않고 그대로 쓸 수 있다.
+    private void assertUpserted(final SseEvent event, final long deliveryId) throws Exception {
+        assertThat(event.name()).isEqualTo(DeliveryRequestEventStream.REQUEST_UPSERTED_EVENT);
+        final JsonNode list = objectMapper.readTree(
+                get(REQUESTS_PATH, token(1), MediaType.APPLICATION_JSON_VALUE).body());
+        assertThat(list.size()).isOne();
+        assertThat(list.get(0).path("deliveryId").asLong()).isEqualTo(deliveryId);
+        assertThat(objectMapper.readTree(event.data())).isEqualTo(list.get(0));
+    }
+
+    private void assertRemoved(final SseEvent event, final long deliveryId) {
+        assertThat(event).isEqualTo(new SseEvent(
+                DeliveryRequestEventStream.REQUEST_REMOVED_EVENT, "{\"deliveryId\":" + deliveryId + "}"));
+    }
+
     private SseConnection connect(final int driver) throws Exception {
+        return connect(driver, false);
+    }
+
+    private SseConnection connect(final int driver, final boolean payload) throws Exception {
         final HttpResponse<InputStream> response = client.send(
-                request(EVENTS_PATH, token(driver), MediaType.TEXT_EVENT_STREAM_VALUE),
+                request(payload ? EVENTS_PATH + "?payload=true" : EVENTS_PATH, token(driver), MediaType.TEXT_EVENT_STREAM_VALUE),
                 HttpResponse.BodyHandlers.ofInputStream());
         final SseConnection connection = new SseConnection(response);
         connections.add(connection);
@@ -273,7 +364,11 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
     }
 
     private String receiveEvent(final SseConnection connection) throws Exception {
-        final Future<String> event = readers.submit(connection::readEvent);
+        return receive(connection).name();
+    }
+
+    private SseEvent receive(final SseConnection connection) throws Exception {
+        final Future<SseEvent> event = readers.submit(connection::readEvent);
         try {
             return event.get(HTTP_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         } catch (final TimeoutException exception) {
@@ -290,11 +385,22 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
             publishChange();
             assertThat(eventStream.subscriberCount()).isEqualTo(expected);
         });
+        awaitChangesSent();
+    }
+
+    // 단절을 확인하려고 보낸 알림이 남아 있다가 다음에 연결한 화면에 섞이지 않게 한다. 전송 스레드는 하나다.
+    private void awaitChangesSent() {
+        try {
+            ((ExecutorService) ReflectionTestUtils.getField(eventStream, "changeSender"))
+                    .submit(() -> { }).get(HTTP_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        } catch (final Exception exception) {
+            throw new AssertionError(exception);
+        }
     }
 
     private void publishChange() {
         new TransactionTemplate(transactionManager).executeWithoutResult(status ->
-                eventPublisher.publishEvent(new DeliveryRequestsChanged(null, null)));
+                eventPublisher.publishEvent(new DeliveryRequestsChanged(1L, null, null, null)));
     }
 
     private long registerRequest(final long orderId) {
@@ -315,6 +421,9 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
         return "sse-http-test-token-" + driver;
     }
 
+    private record SseEvent(String name, String data) {
+    }
+
     private static final class SseConnection implements AutoCloseable {
 
         private final InputStream body;
@@ -327,12 +436,16 @@ class DeliveryRequestSseHttpIntegrationTest extends MySqlIntegrationTestSupport 
             requestId = response.headers().firstValue("X-Request-Id").orElseThrow();
         }
 
-        private String readEvent() throws IOException {
+        private SseEvent readEvent() throws IOException {
             String eventName = null;
+            String data = null;
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.isEmpty() && eventName != null) {
-                    return eventName;
+                    return new SseEvent(eventName, data);
+                }
+                if (line.startsWith("data:")) {
+                    data = line.substring("data:".length());
                 }
                 if (line.startsWith("event:")) {
                     eventName = line.substring("event:".length()).stripLeading();

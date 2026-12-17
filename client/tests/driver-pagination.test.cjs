@@ -223,3 +223,140 @@ test('빈 목록 뒤에 처음 요청이 생기면 첫 페이지만 읽는다', 
     assert.equal(context.requests.length, 2);
     assert.equal(store.getSnapshot().isRefreshing, false);
 });
+
+const request = (deliveryId, requestedAt = '2026-12-17T03:00:00Z', itemName) => ({ deliveryId, requestedAt, itemName });
+const micros = requestedAt => `${BigInt(Date.parse(requestedAt)) * 1000n}`;
+const upserted = delivery => ({ type: 'upserted', delivery });
+const removed = deliveryId => ({ type: 'removed', deliveryId });
+
+async function opened(items, nextCursor = null) {
+    const context = driver(), store = context.requestPageStore;
+    context.enter(store); context.requests[0].resolve({ items, nextCursor }); await settle();
+    return { context, store };
+}
+
+test('바뀐 한 건은 다시 조회하지 않고 최신순 자리에 넣거나 바꾸거나 뺀다', async () => {
+    const { context, store } = await opened([
+        request(9, '2026-12-17T03:00:02Z'), request(5, '2026-12-17T03:00:00.123456Z'), request(4, '2026-12-17T03:00:00.123Z')
+    ]);
+    store.apply(upserted(request(10, '2026-12-17T03:00:03Z')));
+    store.apply(upserted(request(7, '2026-12-17T03:00:01Z')));
+    store.apply(upserted(request(3, '2026-12-17T03:00:00.123455Z')));
+    store.apply(upserted(request(6, '2026-12-17T03:00:00.123456Z')));
+    store.apply(upserted(request(1, '2026-12-17T02:59:59.999999Z')));
+    assert.deepEqual(ids(store), [10, 9, 7, 6, 5, 3, 4, 1]);
+    store.apply(upserted(request(7, '2026-12-17T03:00:01Z', '새 이름')));
+    store.apply(removed(9)); store.apply(removed(999));
+    assert.deepEqual(ids(store), [10, 7, 6, 5, 3, 4, 1]);
+    assert.equal(store.getSnapshot().state.data[1].itemName, '새 이름');
+    assert.equal(context.requests.length, 1);
+});
+
+test('아직 읽지 않은 페이지의 요청은 넣지 않고 그 페이지를 읽을 때 받는다', async () => {
+    const boundary = '2026-12-17T03:00:01Z';
+    const { context, store } = await opened([request(5, '2026-12-17T03:00:02Z'), request(4, boundary)], cursor(4, micros(boundary)));
+    store.apply(upserted(request(2, '2026-12-17T03:00:00Z')));
+    store.apply(upserted(request(3, boundary)));
+    assert.deepEqual(ids(store), [5, 4]);
+    store.apply(upserted(request(6, boundary)));
+    assert.deepEqual(ids(store), [5, 6, 4]);
+    store.loadMore(); context.requests[1].resolve({ items: [request(3, boundary), request(2)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [5, 6, 4, 3, 2]);
+});
+
+test('읽은 목록의 마지막 요청이 빠졌다가 다시 열리면 다시 나타난다', async () => {
+    const boundary = '2026-12-17T03:00:01Z';
+    const { store } = await opened([request(5, boundary), request(4, boundary)], cursor(4, micros(boundary)));
+    store.apply(removed(4)); store.apply(upserted(request(4, boundary)));
+    assert.deepEqual(ids(store), [5, 4]);
+});
+
+test('조회 중에 온 변경은 바로 보여 주고 변경 전 응답이 늦게 와도 되돌리지 않는다', async () => {
+    const { context, store } = await opened([request(3), request(2)]);
+    store.refresh();
+    store.apply(removed(3)); store.apply(upserted(request(4)));
+    assert.deepEqual(ids(store), [4, 2]);
+    context.requests[1].resolve({ items: [request(3), request(2)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [4, 2]);
+    // 다음 조회는 이전 변경을 다시 적용하지 않고 서버 응답을 따른다.
+    store.refresh(); context.requests[2].resolve({ items: [request(3), request(2)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [3, 2]);
+    assert.equal(context.requests.length, 3);
+});
+
+test('다음 페이지를 읽는 동안 빠지거나 다시 열린 요청도 응답 뒤에 반영한다', async () => {
+    const boundary = '2026-12-17T03:00:01Z';
+    const { context, store } = await opened([request(4, boundary)], cursor(4, micros(boundary)));
+    store.loadMore();
+    store.apply(removed(3)); store.apply(upserted(request(2)));
+    assert.deepEqual(ids(store), [4]);
+    context.requests[1].resolve({ items: [request(3), request(1)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [4, 2, 1]);
+});
+
+test('이전 조회 때 빠졌다가 다시 열린 요청은 다음 페이지를 읽어도 사라지지 않는다', async () => {
+    const boundary = '2026-12-17T03:00:01Z';
+    const { context, store } = await opened([request(5, boundary), request(4, boundary)], cursor(4, micros(boundary)));
+    store.refresh(); store.apply(removed(5));
+    context.requests[1].resolve({ items: [request(5, boundary), request(4, boundary)], nextCursor: cursor(4, micros(boundary)) }); await settle();
+    store.apply(upserted(request(5, boundary)));
+    store.loadMore(); context.requests[2].resolve({ items: [request(1)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [5, 4, 1]);
+});
+
+test('첫 조회 중에 온 변경은 응답과 합치고 조회에 실패한 화면은 변경이 오면 다시 조회한다', async () => {
+    const context = driver(), store = context.requestPageStore;
+    context.enter(store); store.apply(removed(2));
+    assert.equal(store.getSnapshot().state.status, 'loading');
+    context.requests[0].resolve({ items: [request(3), request(2)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [3]);
+
+    const failed = driver();
+    failed.enter(failed.requestPageStore); failed.requests[0].reject(new Error()); await settle();
+    failed.requestPageStore.apply(upserted(request(1)));
+    assert.equal(failed.requests.length, 2);
+});
+
+test('계정이 바뀌면 이전 계정의 변경을 반영하지 않는다', async () => {
+    const { context, store } = await opened([request(3)]);
+    store.refresh(); store.apply(removed(8));
+    context.changeAccount('driver-2');
+    store.apply(upserted(request(4)));
+    assert.deepEqual(ids(store), [3]);
+    context.enter(store); context.requests[2].resolve({ items: [request(8)], nextCursor: null }); await settle();
+    assert.deepEqual(ids(store), [8]);
+});
+
+test('실시간 연결은 내용을 요청하고 나뉘어 온 이벤트를 종류별로 전달한다', async () => {
+    const urls = [], calls = [];
+    const encoder = new TextEncoder();
+    const bytes = encoder.encode('event:connected\ndata:{}\n\n:heartbeat\n\n'
+        + 'event:delivery-request-upserted\ndata:{"deliveryId":7,"itemName":"원목 의자"}\n\n'
+        + 'event:delivery-request-removed\ndata:{"deliveryId":7}\n\n'
+        + 'event:bundle-candidates-changed\ndata:{}\n\nevent:delivery-requests-changed\ndata:{}\n\n');
+    const source = readFileSync(path.join(__dirname, '../src/api/deliveryRepository.ts'), 'utf8');
+    const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } });
+    const module = { exports: {} };
+    runInNewContext(outputText, {
+        module, exports: module.exports, AbortController, TextDecoder, setTimeout, clearTimeout,
+        require: () => ({ deliveryTokenStore: { get: () => 'token' } }),
+        document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+        fetch: async url => {
+            urls.push(url);
+            // 한글 중간에서 잘려도 이어 붙인다.
+            return new Response(new ReadableStream({ start(controller) {
+                for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.slice(i, i + 7));
+                controller.close();
+            } }));
+        }
+    });
+    const close = module.exports.subscribeRequestEvents(
+        () => calls.push('refresh'), change => calls.push(JSON.parse(JSON.stringify(change))),
+        () => calls.push('login'), () => {}, () => calls.push('bundle')
+    );
+    await new Promise(resolve => setTimeout(resolve, 50)); close();
+    assert.deepEqual(urls, ['/api/delivery/requests/events?payload=true']);
+    // 처음 refresh는 연결될 때의 조회, 마지막은 서버가 내용을 읽지 못했을 때의 조회다.
+    assert.deepEqual(calls, ['refresh',
+        { type: 'upserted', delivery: { deliveryId: 7, itemName: '원목 의자' } }, { type: 'removed', deliveryId: 7 }, 'bundle', 'refresh']);
+});

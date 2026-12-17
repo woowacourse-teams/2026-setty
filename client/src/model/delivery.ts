@@ -22,7 +22,14 @@ export type DeliverySummary = {
     deliveryFee: number;
     estimatedDistanceMeters: number | null;
     status: DeliveryStatus;
+    /** 배차 요청 목록에만 있다. 내 배차 목록에는 없다. */
+    requestedAt?: string;
 };
+
+/** 배차 요청 목록에서 바뀐 한 건. 새로 보이거나 다시 열린 요청은 목록 한 줄을, 빠진 요청은 ID만 받는다. */
+export type DeliveryRequestChange =
+    | { type: 'upserted'; delivery: DeliverySummary }
+    | { type: 'removed'; deliveryId: number };
 
 /** 지금 칸에서 출발해 내 진행 중 배차의 도착 칸 근처로 가는 대기 요청. 서버가 내 칸을 모르면 cell이 null이다. */
 export type BundleCandidates = {

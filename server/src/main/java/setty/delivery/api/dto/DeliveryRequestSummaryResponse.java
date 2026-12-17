@@ -32,4 +32,20 @@ public record DeliveryRequestSummaryResponse(
                 summary.requestedAt()
         );
     }
+
+    public static DeliveryRequestSummaryResponse from(final DeliveryRequest.Detail detail, final String thumbnailUrl,
+                                                      final Integer estimatedDistanceMeters) {
+        return new DeliveryRequestSummaryResponse(
+                detail.deliveryId(),
+                detail.itemName(),
+                detail.category(),
+                thumbnailUrl,
+                detail.pickupAddress(),
+                detail.deliveryAddress(),
+                detail.deliveryFee(),
+                estimatedDistanceMeters,
+                detail.status(),
+                detail.requestedAt()
+        );
+    }
 }

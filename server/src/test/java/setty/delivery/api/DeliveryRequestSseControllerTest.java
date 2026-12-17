@@ -31,6 +31,7 @@ import setty.delivery.application.DeliveryQueryService;
 import setty.delivery.auth.domain.DeliveryMember;
 import setty.delivery.domain.DriverId;
 import setty.global.auth.LoginDeliveryMember;
+import tools.jackson.databind.json.JsonMapper;
 
 class DeliveryRequestSseControllerTest {
 
@@ -43,7 +44,8 @@ class DeliveryRequestSseControllerTest {
     @BeforeEach
     void setUp() {
         stream = new DeliveryRequestEventStream(3,
-                () -> new SseEmitter(DeliveryRequestEventStream.CONNECTION_TIMEOUT_MILLIS), meterRegistry);
+                () -> new SseEmitter(DeliveryRequestEventStream.CONNECTION_TIMEOUT_MILLIS),
+                mock(DeliveryQueryService.class), JsonMapper.builder().build(), meterRegistry);
         final DeliveryController controller = new DeliveryController(
                 mock(DeliveryQueryService.class), mock(DeliveryLifecycleService.class), stream,
                 mock(BundleCandidateService.class));

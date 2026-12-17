@@ -76,13 +76,15 @@ public class DeliveryController {
 
     @GetMapping(value = "/requests/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public ResponseEntity<SseEmitter> subscribeRequestEvents(
-            @LoginDeliveryMember final DeliveryMember member
+            @LoginDeliveryMember final DeliveryMember member,
+            // 바뀐 요청의 내용을 이벤트로 받을 수 있는 화면만 true로 연결한다. 기사 앱은 빈 알림을 받고 목록을 다시 조회한다.
+            @RequestParam(defaultValue = "false") final boolean payload
     ) {
         final DriverId driverId = authenticatedDriverId(member);
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noCache())
                 .header("X-Accel-Buffering", "no")
-                .body(deliveryRequestEventStream.subscribe(driverId));
+                .body(deliveryRequestEventStream.subscribe(driverId, payload));
     }
 
     @GetMapping("/requests/bundle")

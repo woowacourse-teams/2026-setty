@@ -53,9 +53,9 @@ export function DriverRequestsScreen() {
     }, [refresh, loadBundle]);
 
     useDriverLocation();
-    // 목록이 바뀌면(내가 수락·완료해 도착지가 바뀐 경우 포함) 후보도 다시 불러온다
+    // 바뀐 요청은 그 한 건만 반영하고, 묶음 후보는 서버가 내 후보가 바뀌었다고 알릴 때만 다시 불러온다
     useEffect(
-        () => subscribeRequestEvents(refreshAll, navigateToDriverLogin, setIsLive, loadBundle),
+        () => subscribeRequestEvents(refreshAll, requestPageStore.apply, navigateToDriverLogin, setIsLive, loadBundle),
         [refreshAll, navigateToDriverLogin, loadBundle]
     );
     // 실시간 연결이 끊겼거나 서버가 연결 수 제한으로 거절하면 대신 주기적으로 불러온다

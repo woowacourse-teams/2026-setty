@@ -5,12 +5,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -87,9 +89,17 @@ public class BundleCandidateService {
         final List<DeliveryRequest.Summary> candidates = select(position.cell(),
                 deliveryQueryRepository.findInProgressDeliveryCells(List.of(driverId.value()))
                         .getOrDefault(driverId.value(), Set.of()));
-        // 웹이 이 결과를 보고 있으므로, 다음 알림은 이 목록과 달라질 때만 보낸다.
-        positions.computeIfPresent(driverId.value(), (id, current) ->
-                new DriverPosition(current.cell(), current.seenAt(), deliveryIds(candidates)));
+        // 이 화면이 결과를 보고 있으므로, 다음 알림은 이 목록과 달라질 때만 보낸다.
+        final List<Long> candidateIds = deliveryIds(candidates);
+        final AtomicBoolean changed = new AtomicBoolean();
+        positions.computeIfPresent(driverId.value(), (id, current) -> {
+            changed.set(!candidateIds.equals(current.sentIds()));
+            return new DriverPosition(current.cell(), current.seenAt(), candidateIds);
+        });
+        // 이 조회가 알림보다 먼저 변경을 발견하면 같은 배송원의 다른 화면은 알림을 받지 못하므로 여기서 알린다.
+        if (changed.get()) {
+            eventPublisher.publishEvent(new BundleCandidatesChanged(driverId.value()));
+        }
         return new Candidates(position.cell(), candidates);
     }
 
@@ -98,13 +108,17 @@ public class BundleCandidateService {
     @Order(Ordered.HIGHEST_PRECEDENCE)
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void on(final DeliveryRequestsChanged event) {
-        if (event.pickupCell() == null || event.deliveryCell() == null) {
-            return;
-        }
         try {
-            if (cellCallCache.reload(event.pickupCell(), event.deliveryCell())) {
-                refresh(driversIn(Set.of(event.pickupCell())));
+            final Set<Long> driverIds = new HashSet<>();
+            if (event.pickupCell() != null && event.deliveryCell() != null
+                    && cellCallCache.reload(event.pickupCell(), event.deliveryCell())) {
+                driverIds.addAll(driversIn(Set.of(event.pickupCell())));
             }
+            // 수락하거나 배차를 취소한 배송원은 도착지가 달라져, 다른 칸에 있어도 후보가 바뀔 수 있다.
+            if (event.driverId() != null) {
+                driverIds.add(event.driverId());
+            }
+            refresh(driverIds);
         } catch (final RuntimeException exception) {
             LOGGER.warn("칸 캐시 갱신에 실패했습니다. 다음 DB 맞춤에서 다시 반영합니다.", exception);
         }

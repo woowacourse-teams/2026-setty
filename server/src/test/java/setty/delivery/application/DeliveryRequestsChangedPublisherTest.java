@@ -2,7 +2,6 @@ package setty.delivery.application;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -13,6 +12,7 @@ import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.test.util.ReflectionTestUtils;
 import setty.common.DeliveryAssignmentCancelled;
 import setty.delivery.domain.DeliveryId;
 import setty.delivery.domain.DriverId;
@@ -35,6 +35,12 @@ class DeliveryRequestsChangedPublisherTest {
         final DeliveryOrderDecisionRepository decisionRepository = mock(DeliveryOrderDecisionRepository.class);
         final ApplicationEventPublisher eventPublisher = mock(ApplicationEventPublisher.class);
         when(decisionRepository.decideRequested(any(OrderId.class), any(Instant.class))).thenReturn(true);
+        // 저장하면 DB가 배송 ID를 채운다.
+        when(deliveryRepository.save(any(Delivery.class))).thenAnswer(invocation -> {
+            final Delivery saved = invocation.getArgument(0);
+            ReflectionTestUtils.setField(saved, "id", 1L);
+            return saved;
+        });
         final RegisterDeliveryService service = new RegisterDeliveryService(
                 deliveryRepository,
                 decisionRepository,
@@ -54,7 +60,7 @@ class DeliveryRequestsChangedPublisherTest {
 
         final InOrder inOrder = inOrder(deliveryRepository, eventPublisher);
         inOrder.verify(deliveryRepository).save(any(Delivery.class));
-        inOrder.verify(eventPublisher).publishEvent(isA(DeliveryRequestsChanged.class));
+        inOrder.verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, null, null, null));
     }
 
     @Test
@@ -77,7 +83,7 @@ class DeliveryRequestsChangedPublisherTest {
 
         service.accept(new DeliveryId(1L), new DriverId(3L), REQUESTED_AT);
 
-        verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1_468_580_097, 1_468_875_040));
+        verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, 1_468_580_097, 1_468_875_040, 3L));
     }
 
     @Test
@@ -96,6 +102,7 @@ class DeliveryRequestsChangedPublisherTest {
                 EstimatedDeliveryFee.from(10_000),
                 REQUESTED_AT
         );
+        ReflectionTestUtils.setField(delivery, "id", 1L);
         delivery.accept(new DriverId(3L), acceptedAt);
         when(deliveryRepository.findByIdForUpdate(anyLong())).thenReturn(Optional.of(delivery));
         final DeliveryLifecycleService service = new DeliveryLifecycleService(
@@ -107,6 +114,6 @@ class DeliveryRequestsChangedPublisherTest {
         service.cancelAssignment(new DeliveryId(1L), new DriverId(3L), cancelledAt);
 
         verify(eventPublisher).publishEvent(new DeliveryAssignmentCancelled(1L, 2L, 3L, acceptedAt, cancelledAt));
-        verify(eventPublisher).publishEvent(isA(DeliveryRequestsChanged.class));
+        verify(eventPublisher).publishEvent(new DeliveryRequestsChanged(1L, null, null, 3L));
     }
 }

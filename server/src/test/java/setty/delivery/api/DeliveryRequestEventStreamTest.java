@@ -4,6 +4,10 @@ import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -14,9 +18,11 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -24,8 +30,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -37,15 +45,24 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import setty.delivery.api.dto.DeliveryRequestSummaryResponse;
 import setty.delivery.application.BundleCandidatesChanged;
+import setty.delivery.application.DeliveryQueryService;
 import setty.delivery.application.DeliveryRequestsChanged;
+import setty.delivery.application.readmodel.DeliveryRequest;
+import setty.delivery.domain.DeliveryId;
 import setty.delivery.domain.DriverId;
+import setty.delivery.domain.delivery.DeliveryStatus;
 import setty.global.logging.SseCompletionLogging;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 class DeliveryRequestEventStreamTest {
 
     private static final DriverId FIRST_DRIVER = new DriverId(1L);
     private static final DriverId SECOND_DRIVER = new DriverId(2L);
+    private static final DeliveryId DELIVERY_ID = new DeliveryId(7L);
+    private static final DeliveryRequestsChanged CHANGED = new DeliveryRequestsChanged(7L, null, null, null);
     private static final int MAX_TOTAL_CONNECTIONS = 3;
     private static final String CONNECTED_EVENT = "event:connected\ndata:{}\n\n";
     private static final String REQUESTS_CHANGED_EVENT = "event:delivery-requests-changed\ndata:{}\n\n";
@@ -53,6 +70,8 @@ class DeliveryRequestEventStreamTest {
 
     private final MockClock clock = new MockClock();
     private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
+    private final DeliveryQueryService deliveryQueryService = mock(DeliveryQueryService.class);
+    private final ObjectMapper objectMapper = JsonMapper.builder().build();
     private DeliveryRequestEventStream stream;
 
     @AfterEach
@@ -66,10 +85,11 @@ class DeliveryRequestEventStreamTest {
     @Test
     void subscriptionReceivesConnectionAndRequestChangedEvents() {
         final CapturingSseEmitter emitter = new CapturingSseEmitter();
-        stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS, () -> emitter, meterRegistry);
+        stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS, () -> emitter,
+                deliveryQueryService, objectMapper, meterRegistry);
 
-        stream.subscribe(FIRST_DRIVER);
-        stream.on(new DeliveryRequestsChanged(null, null));
+        stream.subscribe(FIRST_DRIVER, false);
+        publishChange();
 
         assertThat(stream.subscriberCount()).isOne();
         assertThat(stream.subscriberCount(new DriverId(1L))).isOne();
@@ -80,10 +100,10 @@ class DeliveryRequestEventStreamTest {
     void multipleConnectionsAreCountedByDriverAndReceiveTheSameChangeNotification() {
         final List<CapturingSseEmitter> emitters = createStream();
 
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
-        stream.on(new DeliveryRequestsChanged(null, null));
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
+        publishChange();
 
         assertThat(stream.subscriberCount()).isEqualTo(3);
         assertThat(stream.subscriberCount(FIRST_DRIVER)).isEqualTo(2);
@@ -94,11 +114,163 @@ class DeliveryRequestEventStreamTest {
     }
 
     @Test
+    void payloadConnectionReceivesTheAvailableRequestWhileOthersReceiveOnlyTheChange() {
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID)).thenReturn(Optional.of(availableRequest()));
+        when(deliveryQueryService.findThumbnailUrls(List.of(70L))).thenReturn(Map.of(70L, "https://image.test/7.jpg"));
+        when(deliveryQueryService.estimateDistanceMeters("1159010200", "1162010100")).thenReturn(3_200);
+        stream.subscribe(FIRST_DRIVER, true);
+        stream.subscribe(SECOND_DRIVER, true);
+        stream.subscribe(SECOND_DRIVER, false);
+
+        publishChange();
+
+        final String upserted = "event:delivery-request-upserted\ndata:" + objectMapper.writeValueAsString(
+                DeliveryRequestSummaryResponse.from(availableRequest(), "https://image.test/7.jpg", 3_200)) + "\n\n";
+        assertThat(upserted).contains("\"deliveryId\":7", "\"requestedAt\":\"2026-12-17T03:00:00.123456Z\"");
+        assertThat(emitters.get(0).events).containsExactly(CONNECTED_EVENT, upserted);
+        assertThat(emitters.get(1).events).containsExactly(CONNECTED_EVENT, upserted);
+        assertThat(emitters.get(2).events).containsExactly(CONNECTED_EVENT, REQUESTS_CHANGED_EVENT);
+        // 연결 수와 관계없이 한 번만 읽는다.
+        verify(deliveryQueryService).findRequestIfAvailable(DELIVERY_ID);
+        verify(deliveryQueryService).findThumbnailUrls(List.of(70L));
+    }
+
+    @Test
+    void payloadConnectionReceivesOnlyTheIdWhenTheRequestIsNoLongerAvailable() {
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID)).thenReturn(Optional.empty());
+        stream.subscribe(FIRST_DRIVER, true);
+
+        publishChange();
+
+        assertThat(emitters.getFirst().events).containsExactly(
+                CONNECTED_EVENT, "event:delivery-request-removed\ndata:{\"deliveryId\":7}\n\n");
+    }
+
+    @Test
+    void readFailureFallsBackToTheRefreshNotificationAndLaterChangesAreStillSent() {
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID))
+                .thenThrow(new IllegalStateException("DB 조회 실패"))
+                .thenReturn(Optional.empty());
+        stream.subscribe(FIRST_DRIVER, true);
+
+        publishChange();
+        publishChange();
+
+        assertThat(emitters.getFirst().events).containsExactly(CONNECTED_EVENT, REQUESTS_CHANGED_EVENT,
+                "event:delivery-request-removed\ndata:{\"deliveryId\":7}\n\n");
+    }
+
+    @Test
+    void changeIsNotReadWhenNoConnectionReceivesPayload() {
+        createStream();
+        stream.subscribe(FIRST_DRIVER, false);
+
+        publishChange();
+
+        verifyNoInteractions(deliveryQueryService);
+    }
+
+    @Test
+    void slowSendDoesNotBlockTheRequestThatChangedTheDelivery() throws Exception {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID)).thenAnswer(invocation -> {
+            entered.countDown();
+            await(release);
+            return Optional.empty();
+        });
+        stream.subscribe(FIRST_DRIVER, true);
+        try {
+            // 전송 스레드가 멈춰 있어도 두 번 모두 바로 돌아온다.
+            stream.on(CHANGED);
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            stream.on(CHANGED);
+            assertThat(emitters.getFirst().events).containsExactly(CONNECTED_EVENT);
+        } finally {
+            release.countDown();
+        }
+        awaitChangesSent();
+        assertThat(emitters.getFirst().events).hasSize(3);
+    }
+
+    @Test
+    void laterChangeIsNotSentBeforeAnEarlierChangeThatAlreadyReadTheOldState() throws Exception {
+        final AtomicReference<Optional<DeliveryRequest.Detail>> current =
+                new AtomicReference<>(Optional.of(availableRequest()));
+        final CountDownLatch oldStateRead = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID)).thenAnswer(invocation -> current.get());
+        when(deliveryQueryService.findThumbnailUrls(List.of(70L))).thenAnswer(invocation -> {
+            oldStateRead.countDown();
+            await(release);
+            return Map.of();
+        });
+        stream.subscribe(FIRST_DRIVER, true);
+        final CapturingSseEmitter emitter = emitters.getFirst();
+        final ExecutorService requests = Executors.newFixedThreadPool(2);
+        try {
+            final Future<?> reopened = requests.submit(() -> stream.on(CHANGED));
+            assertThat(oldStateRead.await(5, TimeUnit.SECONDS)).isTrue();
+            current.set(Optional.empty());
+            final Future<?> accepted = requests.submit(() -> stream.on(CHANGED));
+
+            // 나중 변경이 먼저 나가면, 뒤이어 나간 이전 상태가 수락된 요청을 화면에 되살린다.
+            Awaitility.await().during(Duration.ofMillis(300)).atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(emitter.events).containsExactly(CONNECTED_EVENT));
+            release.countDown();
+            reopened.get(5, TimeUnit.SECONDS);
+            accepted.get(5, TimeUnit.SECONDS);
+            awaitChangesSent();
+        } finally {
+            release.countDown();
+            requests.shutdownNow();
+        }
+
+        assertThat(emitter.events).hasSize(3);
+        assertThat(emitter.events.get(1)).startsWith("event:delivery-request-upserted\n");
+        assertThat(emitter.events.get(2)).startsWith("event:delivery-request-removed\n");
+    }
+
+    @Test
+    void connectionWithoutPayloadIsNotDelayedByTheRead() throws Exception {
+        final CountDownLatch release = new CountDownLatch(1);
+        final List<CapturingSseEmitter> emitters = createStream();
+        when(deliveryQueryService.findRequestIfAvailable(DELIVERY_ID)).thenAnswer(invocation -> {
+            await(release);
+            return Optional.empty();
+        });
+        stream.subscribe(FIRST_DRIVER, true);
+        stream.subscribe(SECOND_DRIVER, false);
+        try {
+            stream.on(CHANGED);
+
+            Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertThat(emitters.get(1).events).containsExactly(CONNECTED_EVENT, REQUESTS_CHANGED_EVENT));
+            assertThat(emitters.get(0).events).containsExactly(CONNECTED_EVENT);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void changeAfterCloseDoesNotEscapeListener() {
+        createStream();
+        stream.close();
+
+        assertThatCode(() -> stream.on(CHANGED)).doesNotThrowAnyException();
+    }
+
+    @Test
     void bundleCandidateChangeIsSentOnlyToThatDriversConnections() {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
 
         stream.on(new BundleCandidatesChanged(FIRST_DRIVER.value()));
 
@@ -110,8 +282,8 @@ class DeliveryRequestEventStreamTest {
     @Test
     void thirdConnectionOfTheSameDriverIsRejectedWithoutChangingExistingConnections() {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
 
         assertRejected(FIRST_DRIVER, DeliveryRequestSseRejectedException.Reason.DRIVER_LIMIT_EXCEEDED);
 
@@ -119,7 +291,7 @@ class DeliveryRequestEventStreamTest {
         assertThat(stream.subscriberCount(FIRST_DRIVER)).isEqualTo(2);
         assertThat(emitters.get(2).events).isEmpty();
         emitters.get(2).fireCompletion();
-        stream.on(new DeliveryRequestsChanged(null, null));
+        publishChange();
         assertThat(stream.subscriberCount()).isEqualTo(2);
         assertThat(emitters.subList(0, 2)).allSatisfy(emitter ->
                 assertThat(emitter.events).containsExactly(CONNECTED_EVENT, REQUESTS_CHANGED_EVENT));
@@ -128,9 +300,9 @@ class DeliveryRequestEventStreamTest {
     @Test
     void totalLimitIncludesConnectionsOfAllDrivers() {
         createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
 
         assertRejected(new DriverId(3L), DeliveryRequestSseRejectedException.Reason.TOTAL_LIMIT_EXCEEDED);
 
@@ -143,9 +315,9 @@ class DeliveryRequestEventStreamTest {
     @EnumSource(Cleanup.class)
     void cleanupRestoresOneSlotAndRepeatedCallbacksDoNotReleaseAnotherConnection(final Cleanup cleanup) {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
         final CapturingSseEmitter removed = emitters.getFirst();
 
         switch (cleanup) {
@@ -154,7 +326,7 @@ class DeliveryRequestEventStreamTest {
             case ERROR -> removed.fireError();
             case SEND_FAILURE -> {
                 removed.failWith(new IllegalStateException("전송 실패"));
-                stream.on(new DeliveryRequestsChanged(null, null));
+                publishChange();
             }
         }
         removed.fireCompletion();
@@ -166,7 +338,7 @@ class DeliveryRequestEventStreamTest {
         assertThat(totalRemovals()).isOne();
         assertThat(removalCount(DeliveryRequestEventStream.RemovalReason.valueOf(cleanup.name()))).isOne();
 
-        stream.subscribe(FIRST_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
         removed.fireCompletion();
         assertThat(stream.subscriberCount()).isEqualTo(MAX_TOTAL_CONNECTIONS);
         assertThat(stream.subscriberCount(FIRST_DRIVER)).isEqualTo(2);
@@ -207,13 +379,14 @@ class DeliveryRequestEventStreamTest {
         final BlockingSendSseEmitter blocked = new BlockingSendSseEmitter();
         final AtomicInteger created = new AtomicInteger();
         stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS,
-                () -> created.getAndIncrement() == 0 ? blocked : new CapturingSseEmitter(), meterRegistry);
+                () -> created.getAndIncrement() == 0 ? blocked : new CapturingSseEmitter(),
+                deliveryQueryService, objectMapper, meterRegistry);
         final ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
-            final Future<SseEmitter> sending = executor.submit(() -> stream.subscribe(FIRST_DRIVER));
+            final Future<SseEmitter> sending = executor.submit(() -> stream.subscribe(FIRST_DRIVER, false));
             assertThat(blocked.entered.await(5, TimeUnit.SECONDS)).isTrue();
 
-            executor.submit(() -> stream.subscribe(SECOND_DRIVER)).get(5, TimeUnit.SECONDS);
+            executor.submit(() -> stream.subscribe(SECOND_DRIVER, false)).get(5, TimeUnit.SECONDS);
             executor.submit(blocked::fireCompletion).get(5, TimeUnit.SECONDS);
 
             assertThat(stream.subscriberCount()).isOne();
@@ -234,9 +407,10 @@ class DeliveryRequestEventStreamTest {
         final BlockingCompleteSseEmitter blocked = new BlockingCompleteSseEmitter();
         final AtomicInteger created = new AtomicInteger();
         stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS,
-                () -> created.getAndIncrement() == 0 ? blocked : new CapturingSseEmitter(), meterRegistry);
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+                () -> created.getAndIncrement() == 0 ? blocked : new CapturingSseEmitter(),
+                deliveryQueryService, objectMapper, meterRegistry);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
         final ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             final Future<?> closing = executor.submit(stream::close);
@@ -267,7 +441,7 @@ class DeliveryRequestEventStreamTest {
             entered.countDown();
             await(release);
             return new CapturingSseEmitter();
-        }, meterRegistry);
+        }, deliveryQueryService, objectMapper, meterRegistry);
         final ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             final Future<?> subscribing = executor.submit(() ->
@@ -290,16 +464,17 @@ class DeliveryRequestEventStreamTest {
     @ValueSource(ints = {0, -1})
     void nonPositiveTotalLimitIsRejected(final int maxTotalConnections) {
         assertThatThrownBy(() -> new DeliveryRequestEventStream(
-                maxTotalConnections, CapturingSseEmitter::new, meterRegistry))
+                maxTotalConnections, CapturingSseEmitter::new,
+                deliveryQueryService, objectMapper, meterRegistry))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
     void completionTimeoutAndErrorRemoveOnlyTheirOwnConnections() {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
 
         emitters.get(0).fireCompletion();
         assertThat(stream.subscriberCount()).isEqualTo(2);
@@ -319,13 +494,13 @@ class DeliveryRequestEventStreamTest {
     @Test
     void repeatedCleanupDoesNotRemoveAnotherConnectionOfTheSameDriver() {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
 
         emitters.get(0).fireCompletion();
         emitters.get(0).fireTimeout();
         emitters.get(0).fireError();
-        stream.on(new DeliveryRequestsChanged(null, null));
+        publishChange();
 
         assertThat(stream.subscriberCount()).isOne();
         assertThat(stream.subscriberCount(FIRST_DRIVER)).isOne();
@@ -336,12 +511,12 @@ class DeliveryRequestEventStreamTest {
     @Test
     void failedChangeSendRemovesOnlyTheFailedConnection() {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
         emitters.get(0).failWith(new IllegalStateException("전송 실패"));
 
-        stream.on(new DeliveryRequestsChanged(null, null));
+        publishChange();
         emitters.get(0).fireCompletion();
 
         assertThat(stream.subscriberCount()).isEqualTo(2);
@@ -354,8 +529,8 @@ class DeliveryRequestEventStreamTest {
     @Test
     void heartbeatIsSentToEveryDriver() {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
 
         ReflectionTestUtils.invokeMethod(stream, "sendHeartbeat");
 
@@ -366,8 +541,8 @@ class DeliveryRequestEventStreamTest {
     @Test
     void closeCompletesEveryConnectionAndClearsDriverCounts() {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
 
         stream.close();
 
@@ -379,9 +554,10 @@ class DeliveryRequestEventStreamTest {
 
     @Test
     void failedSendRemovesDisconnectedSubscriber() {
-        stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS, FailingSseEmitter::new, meterRegistry);
+        stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS, FailingSseEmitter::new,
+                deliveryQueryService, objectMapper, meterRegistry);
 
-        stream.subscribe(FIRST_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
 
         assertThat(stream.subscriberCount()).isZero();
         assertThat(stream.subscriberCount(FIRST_DRIVER)).isZero();
@@ -392,11 +568,12 @@ class DeliveryRequestEventStreamTest {
     @Test
     void notificationFailureDoesNotEscapeListener() {
         final CapturingSseEmitter emitter = new CapturingSseEmitter();
-        stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS, () -> emitter, meterRegistry);
-        stream.subscribe(FIRST_DRIVER);
+        stream = new DeliveryRequestEventStream(MAX_TOTAL_CONNECTIONS, () -> emitter,
+                deliveryQueryService, objectMapper, meterRegistry);
+        stream.subscribe(FIRST_DRIVER, false);
         emitter.failWith(new UnsupportedOperationException("전송 실패"));
 
-        assertThatCode(() -> stream.on(new DeliveryRequestsChanged(null, null)))
+        assertThatCode(() -> publishChange())
                 .doesNotThrowAnyException();
     }
 
@@ -416,8 +593,8 @@ class DeliveryRequestEventStreamTest {
         assertThat(totalRemovals()).isZero();
         assertThat(meterRegistry.getMeters()).hasSize(6);
 
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(FIRST_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(FIRST_DRIVER, false);
         assertRejected(FIRST_DRIVER, DeliveryRequestSseRejectedException.Reason.DRIVER_LIMIT_EXCEEDED);
         emitters.get(2).fireError();
         emitters.get(2).fireTimeout();
@@ -433,8 +610,8 @@ class DeliveryRequestEventStreamTest {
     @Test
     void concurrentCallbacksAndShutdownRecordEachSubscriptionOnce() throws Exception {
         final List<CapturingSseEmitter> emitters = createStream();
-        stream.subscribe(FIRST_DRIVER);
-        stream.subscribe(SECOND_DRIVER);
+        stream.subscribe(FIRST_DRIVER, false);
+        stream.subscribe(SECOND_DRIVER, false);
         final CapturingSseEmitter emitter = emitters.getFirst();
         final List<Runnable> signals = List.of(
                 emitter::fireCompletion, emitter::fireTimeout, emitter::fireError, stream::close);
@@ -479,7 +656,7 @@ class DeliveryRequestEventStreamTest {
         try {
             final List<CapturingSseEmitter> emitters = createStream();
             MDC.put("requestId", "subscription-request");
-            stream.subscribe(FIRST_DRIVER);
+            stream.subscribe(FIRST_DRIVER, false);
             MDC.remove("requestId");
             clock.add(Duration.ofSeconds(2));
             final long removedAt = clock.wallTime();
@@ -539,6 +716,26 @@ class DeliveryRequestEventStreamTest {
         }
     }
 
+    private void publishChange() {
+        stream.on(CHANGED);
+        awaitChangesSent();
+    }
+
+    // 전송 스레드가 하나라 마지막에 넣은 빈 작업이 끝나면 앞선 전송도 끝났다.
+    private void awaitChangesSent() {
+        try {
+            ((ExecutorService) ReflectionTestUtils.getField(stream, "changeSender"))
+                    .submit(() -> { }).get(5, TimeUnit.SECONDS);
+        } catch (final Exception exception) {
+            throw new AssertionError(exception);
+        }
+    }
+
+    private static DeliveryRequest.Detail availableRequest() {
+        return new DeliveryRequest.Detail(7L, 70L, "가상 원목 의자", "CHAIR", "서울시 가상구 출발로 1", "서울시 가상구 도착로 2",
+                10_000L, DeliveryStatus.REQUESTED, Instant.parse("2026-12-17T03:00:00.123456Z"), "1159010200", "1162010100");
+    }
+
     private double activeSubscriptions() {
         return meterRegistry.get(DeliveryRequestEventStream.ACTIVE_SUBSCRIPTIONS_METRIC).gauge().value();
     }
@@ -559,12 +756,12 @@ class DeliveryRequestEventStreamTest {
             final CapturingSseEmitter emitter = new CapturingSseEmitter();
             emitters.add(emitter);
             return emitter;
-        }, meterRegistry);
+        }, deliveryQueryService, objectMapper, meterRegistry);
         return emitters;
     }
 
     private void assertRejected(final DriverId driverId, final DeliveryRequestSseRejectedException.Reason reason) {
-        assertThatThrownBy(() -> stream.subscribe(driverId))
+        assertThatThrownBy(() -> stream.subscribe(driverId, false))
                 .isInstanceOfSatisfying(DeliveryRequestSseRejectedException.class,
                         exception -> assertThat(exception.reason()).isEqualTo(reason));
     }
@@ -581,7 +778,7 @@ class DeliveryRequestEventStreamTest {
                 ready.countDown();
                 await(start);
                 try {
-                    stream.subscribe(driver);
+                    stream.subscribe(driver, false);
                     return true;
                 } catch (final DeliveryRequestSseRejectedException exception) {
                     assertThat(exception.reason()).isEqualTo(expectedReason);
