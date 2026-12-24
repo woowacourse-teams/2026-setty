@@ -11,6 +11,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.resilience.annotation.Retryable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import setty.common.OrderCancellationRequested;
@@ -70,6 +71,9 @@ public class OrderService {
 
     // 결제 대기 주문 생성 — 결제 전이므로 OrderConfirmed(배차 요청)를 발행하지 않는다.
     // 같은 구매자가 결제창을 닫고 다시 결제하면 새 주문 대신 만료 전 결제 대기 주문을 같은 만료 시각으로 돌려준다.
+    // 만료된 주문이 있던 매물들에 주문이 몰리면 유니크 인덱스의 중복 검사가 같은 구간을 잠가 INSERT끼리 교착할 수 있다.
+    // 교착이면 MySQL이 트랜잭션을 모두 되돌리므로 새 트랜잭션에서 처음부터 다시 시도한다.
+    @Retryable(predicate = DeadlockRetryPredicate.class, maxRetries = 3, delay = 50, jitter = 30)
     @Transactional
     public Order pending(final OrderCreateRequest request, final Member buyer) {
         final Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
