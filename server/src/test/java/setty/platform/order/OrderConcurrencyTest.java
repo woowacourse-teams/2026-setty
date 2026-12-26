@@ -15,6 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
 import javax.sql.DataSource;
 import org.hibernate.resource.jdbc.spi.StatementInspector;
@@ -81,6 +82,7 @@ class OrderConcurrencyTest extends MySqlIntegrationTestSupport {
     void cleanUp() {
         StatementGate.beforeListingLock = null;
         StatementGate.beforeOrderInsert = null;
+        StatementGate.orderInserts.set(0);
         jdbcTemplate.update("DELETE FROM EVENT_PUBLICATION");
         jdbcTemplate.update("DELETE FROM delivery");
         jdbcTemplate.update("DELETE FROM orders");
@@ -155,6 +157,8 @@ class OrderConcurrencyTest extends MySqlIntegrationTestSupport {
 
         assertThat(results).allSatisfy(result -> assertThat(result).isInstanceOf(Order.class));
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM orders", Integer.class)).isEqualTo(2);
+        // 교착해도 다시 시도해 성공하므로 INSERT 횟수로 교착이 없었는지 확인한다.
+        assertThat(StatementGate.orderInserts).hasValue(2);
     }
 
     @Test
@@ -413,12 +417,14 @@ class OrderConcurrencyTest extends MySqlIntegrationTestSupport {
     public static class StatementGate implements StatementInspector {
         static volatile CountDownLatch beforeListingLock;
         static volatile CountDownLatch beforeOrderInsert;
+        static final AtomicInteger orderInserts = new AtomicInteger();
 
         @Override
         public String inspect(final String sql) {
             if (sql.contains("from listings") && sql.contains("for update")) {
                 meet(beforeListingLock);
             } else if (sql.startsWith("insert into orders")) {
+                orderInserts.incrementAndGet();
                 meet(beforeOrderInsert);
             }
             return sql;
